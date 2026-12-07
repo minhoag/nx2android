@@ -105,6 +105,10 @@ __attribute__((weak)) int64_t dm_overlay_pressed(int ctl, uint64_t bit) { (void)
 __attribute__((weak)) int dm_menu_state(void) { return -1; }
 __attribute__((weak)) int dm_menu_scroll_position(void) { return 0; }
 __attribute__((weak)) int dm_menu_audio_available(void) { return 0; }
+#ifdef __ANDROID__
+__attribute__((weak)) int dm_menu_driver_available(void) { return 0; }
+__attribute__((weak)) int dm_menu_driver_manage_available(void) { return 0; }
+#endif
 __attribute__((weak)) int dm_fps_opts(void) { return FPSO_DEFAULT; }   // front_android.c: the counter's options, packed (overlay_layout.h fpso_*)
 __attribute__((weak)) int dm_menu_external_size_available(void) { return 0; }
 __attribute__((weak)) int dm_overlay_fps(void) { return 0; }   // front_android.c: the pause menu's Show FPS
@@ -461,6 +465,8 @@ static const char *ovm_label(int it) {
     case OVM_SIZE: return TR("Size", "大小");
     case OVM_MOD_IMPORT: return TR("Import mod", "导入模组");
     case OVM_MOD_MANAGE: return TR("Manage mods", "管理模组");
+    case OVM_DRV_IMPORT: return TR("Import Driver ZIP", "导入驱动 ZIP");
+    case OVM_DRV_MANAGE: return TR("Manage Drivers", "管理驱动");
     case OVM_RESUME: return TR("Resume", "继续游戏");
     default: return "";
     }
@@ -474,6 +480,8 @@ static const char *ovm_button(int it) {
     case OVM_MOD_MANAGE: return TR("Manage", "管理");
     case OVM_EXTERNAL_SIZE:
     case OVM_AUDIO: return TR("Select", "选择");
+    case OVM_DRV_IMPORT: return TR("Import", "导入");
+    case OVM_DRV_MANAGE: return TR("Manage", "管理");
     default: return NULL;
     }
 }

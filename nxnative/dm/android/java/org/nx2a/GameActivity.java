@@ -2,7 +2,7 @@ package org.nx2a;
 
 import java.nio.charset.StandardCharsets;
 
-/** Optional Java text entry layered on the mod import activity. */
+/** Optional Java text entry layered on the import activity. */
 public class GameActivity extends ImportActivity {
     private final GameKeyboard keyboard = new GameKeyboard(this);
 

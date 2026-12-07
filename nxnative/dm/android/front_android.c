@@ -62,10 +62,13 @@ static ANativeActivity *g_act;
 static jmethodID g_audio_menu_method;
 static jmethodID g_external_size_menu_method;
 static jmethodID g_mod_menu_method, g_mod_manage_method, g_mod_start;
+static jmethodID g_driver_menu_method, g_driver_manage_method;
 int dm_menu_audio_available(void) { return g_audio_menu_method != NULL; }
 int dm_menu_external_size_available(void) { return g_external_size_menu_method != NULL; }
 int dm_menu_mod_available(void) { return g_mod_menu_method != NULL; }
 int dm_menu_mod_manage_available(void) { return g_mod_manage_method != NULL; }
+int dm_menu_driver_available(void) { return g_driver_menu_method != NULL; }
+int dm_menu_driver_manage_available(void) { return g_driver_manage_method != NULL; }
 AAssetManager *dm_front_assets(void) { return g_act ? g_act->assetManager : NULL; }   // the APK's assets (overlay_theme.c: the gamepad's theme)
 static pthread_mutex_t g_win_mu = PTHREAD_MUTEX_INITIALIZER;
 static ANativeWindow *g_win, *g_external_win;
@@ -77,6 +80,8 @@ ANativeWindow *dm_front_window(void) { pthread_mutex_lock(&g_win_mu); ANativeWin
 static ANativeWindow *phone_window(void) { pthread_mutex_lock(&g_win_mu); ANativeWindow *w = g_win; pthread_mutex_unlock(&g_win_mu); return w; }
 int dm_external_active(void) { return atomic_load(&g_external_active); }
 __attribute__((weak)) void vk_window_lost(void) {}   // the backend lets go of the window's swapchain before the window goes
+__attribute__((weak)) void vk_set_internal_dir(const char *path) { (void)path; }
+__attribute__((weak)) const char *vk_active_driver(void) { return NULL; }
 static void on_window_created(ANativeActivity *a, ANativeWindow *w) { (void)a; pthread_mutex_lock(&g_win_mu); g_win = w; pthread_mutex_unlock(&g_win_mu); }
 static void on_window_destroyed(ANativeActivity *a, ANativeWindow *w) { (void)a; (void)w; pthread_mutex_lock(&g_win_mu); g_win = NULL; pthread_mutex_unlock(&g_win_mu); vk_window_lost(); }
 JNIEXPORT void JNICALL Java_org_nx2a_ExternalActivity_externalSurface(JNIEnv *env, jclass cls, jobject surface) {
@@ -784,6 +789,20 @@ static void menu_java(jmethodID method, const char *name) {
     if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); LOG("[menu] %s is unavailable", name); }
     if (attached) (*g_act->vm)->DetachCurrentThread(g_act->vm);
 }
+static void menu_java_str(jmethodID method, const char *arg, const char *action) {
+    if (!g_act || !g_act->vm || !g_act->clazz || !method) return;
+    JNIEnv *e = NULL; int attached = 0;
+    if ((*g_act->vm)->GetEnv(g_act->vm, (void **)&e, JNI_VERSION_1_6) != JNI_OK) {
+        if ((*g_act->vm)->AttachCurrentThread(g_act->vm, &e, NULL) != JNI_OK) return;
+        attached = 1;
+    }
+    jstring value = (*e)->NewStringUTF(e, arg ? arg : "");
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); value = NULL; }
+    (*e)->CallVoidMethod(e, g_act->clazz, method, value);
+    if (value) (*e)->DeleteLocalRef(e, value);
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); LOG("[RED] [menu] %s is unavailable", action); }
+    if (attached) (*g_act->vm)->DetachCurrentThread(g_act->vm);
+}
 static void menu_do(int item) {
     if (item == OVM_OVERLAY) { int on = !atomic_load(&g_set_overlay); atomic_store(&g_set_overlay, on); if (on) atomic_store(&g_set_touch, 0); atomic_store(&g_overlay, 1); settings_save(); }   // Show gamepad on leaves touch passthrough: gamepad and Touch input are exclusive
     else if (item == OVM_RUMBLE) { int on = !atomic_load(&g_set_rumble); atomic_store(&g_set_rumble, on); dm_haptics_android_set(on); settings_save(); }
@@ -806,6 +825,8 @@ static void menu_do(int item) {
     else if (item == OVM_EXTERNAL_SIZE) { menu_java(g_external_size_menu_method, "external resolution"); }
     else if (item == OVM_MOD_IMPORT) { menu_java(g_mod_menu_method, "mod import"); }
     else if (item == OVM_MOD_MANAGE) { menu_java(g_mod_manage_method, "mod manager"); }
+    else if (item == OVM_DRV_IMPORT) { menu_java_str(g_driver_menu_method, vk_active_driver(), "driver import"); }
+    else if (item == OVM_DRV_MANAGE) { menu_java_str(g_driver_manage_method, vk_active_driver(), "driver manager"); }
     if (item >= 0 && item < OVM_N) dm_haptics_android_tap();
     if (item == OVM_RESUME) menu_close(); else dm_overlay_redraw();
 }
@@ -1780,6 +1801,18 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     g_mod_start = activity_class ? (*env)->GetMethodID(env, activity_class, "startMods", "(Z)Ljava/lang/String;") : NULL;
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (activity_class && vk_active_driver() != NULL) {
+        jmethodID has_driver = (*env)->GetMethodID(env, activity_class, "hasDriverImport", "()Z");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); has_driver = NULL; }
+        jboolean driver_ok = has_driver ? (*env)->CallBooleanMethod(env, act->clazz, has_driver) : JNI_FALSE;
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); driver_ok = JNI_FALSE; }
+        if (driver_ok) {
+            g_driver_menu_method = (*env)->GetMethodID(env, activity_class, "importDriverZip", "(Ljava/lang/String;)V");
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_driver_menu_method = NULL; }
+            g_driver_manage_method = (*env)->GetMethodID(env, activity_class, "manageDrivers", "(Ljava/lang/String;)V");
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_driver_manage_method = NULL; }
+        }
+    }
     if (activity_class) (*env)->DeleteLocalRef(env, activity_class);
     snprintf(g_root, sizeof g_root, "%s", act->externalDataPath ? act->externalDataPath : act->internalDataPath);
     char p[700];
@@ -1788,6 +1821,7 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
     setvbuf(stderr, NULL, _IOLBF, 0);
     log_build_line(sdk);
     LOG("[runtime] startup title=%s host_compiled=%s %s", DM_GAME_ID, __DATE__, __TIME__);
+    if (act->internalDataPath && *act->internalDataPath) vk_set_internal_dir(act->internalDataPath);
     setenv("DM_ROOT", g_root, 1);
     snprintf(p, sizeof p, "%s/RomFS", g_root); setenv("DM_ROMFS", p, 0);
     snprintf(p, sizeof p, "%s/save", act->internalDataPath); mkdir(p, 0700); setenv("DM_SAVE", p, 0);
