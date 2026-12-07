@@ -48,13 +48,41 @@ static inline int ov_band(float W, float H, float *y0, float *bh) {   // the ban
 static inline int ov_layout_for_size(int width, int height) {
     float y0, bh, h = (float)height; if (ov_band((float)width, h, &y0, &bh)) h = bh;
     return h > 0 && (float)width / h >= OV_PHONE_ASPECT; }
+// Display (the pause menu's Game tab, settings.txt display=; issue #750): how the game's picture takes its area, the window (or the part above the gamepad's band):
+// Fit, the default, shows all of it at its aspect with black bars; Fill covers the area at its aspect and cuts what runs past; Stretch covers the area, the picture
+// pulled to the area's shape. The aspect is the frame's own, or DM_PRESENT_ASPECT's when a mod makes the game draw a wider scene into its 16:9 frame (porter --aspect)
+enum { OV_FIT, OV_FILL, OV_STRETCH, OV_DISPLAY_N };
+int dm_overlay_display(void);   // front_android.c: OV_FIT, OV_FILL or OV_STRETCH
+// The picture's place for a source rectangle cw x ch at aspect ar (0: cw / ch) in an aw x ah area: pic the whole picture (x, y, w, h; Fill's runs past the area),
+// dst its part inside the area, src the part of the source rectangle (from its top left, as shown) that dst shows. Fit's sizes truncate as the present pass always did
+static inline void ov_fit(int mode, double ar, int cw, int ch, int aw, int ah, int pic[4], int dst[4], int src[4]) {
+    if (cw < 1) cw = 1;
+    if (ch < 1) ch = 1;
+    double pw = ar > 0 ? ch * ar : cw, sx, sy;   // pw: the picture's width at the frame's height
+    if (mode == OV_STRETCH) { sx = (double)aw / cw; sy = (double)ah / ch; }
+    else { double s = mode == OV_FILL ? fmax(aw / pw, (double)ah / ch) : fmin(aw / pw, (double)ah / ch); sx = ar > 0 ? s * pw / cw : s; sy = s; }   // (s itself without an aspect: no rounding moves Fit)
+    int fw = (int)(cw * sx), fh = (int)(ch * sy);
+    if (fw < 1) fw = 1;
+    if (fh < 1) fh = 1;
+    int fx = (aw - fw) / 2, fy = (ah - fh) / 2;
+    int x0 = fx < 0 ? 0 : fx, y0 = fy < 0 ? 0 : fy, x1 = fx + fw > aw ? aw : fx + fw, y1 = fy + fh > ah ? ah : fy + fh;
+    int s0 = (int)lround((double)(x0 - fx) * cw / fw), s1 = (int)lround((double)(x1 - fx) * cw / fw);
+    int t0 = (int)lround((double)(y0 - fy) * ch / fh), t1 = (int)lround((double)(y1 - fy) * ch / fh);
+    if (s0 > cw - 1) s0 = cw - 1;
+    if (t0 > ch - 1) t0 = ch - 1;
+    if (s1 <= s0) s1 = s0 + 1;
+    if (t1 <= t0) t1 = t0 + 1;
+    pic[0] = fx; pic[1] = fy; pic[2] = fw; pic[3] = fh;
+    dst[0] = x0; dst[1] = y0; dst[2] = x1 > x0 ? x1 - x0 : 1; dst[3] = y1 > y0 ? y1 - y0 : 1;
+    src[0] = s0; src[1] = t0; src[2] = s1 - s0; src[3] = t1 - t0;
+}
 int dm_overlay_layout(void);   // front_android.c: 0 the tablet's, 1 the phone's
 #define OV_CTLS (OV_LAYOUTS[dm_overlay_layout()])
 #define OV_KNOB 0.42f        // a stick's knob radius, of the stick's (the theme-less drawing)
 #define OV_MENU_ALPHA 0.70f
 #define OV_FLASH_NS 180000000ll   // a pressed button's flash fades to its held glow in this time
-// front_android.c → gfx_vk_present.c: what to draw (0 nothing; 1 the gamepad; 2 only the menu button). Show gamepad decides between 1 and 2 even with a
-// controller attached. Where a stick's knob is (its offset from the stick's centre
+// front_android.c → gfx_vk_present.c: what to draw (0 nothing; 1 the gamepad; 2 only the menu button; 3 only the menu button, the rest of the screen the game's,
+// which is touch passthrough). Show gamepad decides between 1 and 2 even with a controller attached. Where a stick's knob is (its offset from the stick's centre
 // in stick radii, -1..1), and when each control was pressed (0 = not held; for the d-pad, its four directions by DM_BTN_* bit; a stick: while a finger holds it)
 int dm_overlay_visible(void);
 void dm_overlay_knob(int stick, float *dx, float *dy);
@@ -233,25 +261,32 @@ static inline int fpso_pack(int rows, int pos, int colour, int outline, int size
 static inline int fpso_scale(int base, int size) { return size == FPSO_SMALL ? (base > 1 ? base - 1 : 1) : size == FPSO_LARGE ? base + 1 : size == FPSO_XL ? 2 * base : base; }
 // ---- the pause menu: a panel in the middle of the window: a row of tabs, the open tab's rows, and Resume. Everything is placed in a panel rectangle p
 // (x, y, width, height: the window's for touches, the raster's for drawing), so the touches and the drawing agree ----
-enum { OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_FPS, OVM_SR, OVM_DISPLAY, OVM_SHARP, OVM_MODE, OVM_EXPORT, OVM_IMPORT, OVM_PAD, OVM_AUDIO,
-       OVM_ROW_FPS, OVM_ROW_SOC, OVM_ROW_BAT, OVM_ROW_DRV, OVM_ROW_GRAPH, OVM_POS, OVM_COLOUR, OVM_OUTLINE, OVM_SIZE, OVM_ZONE, OVM_MOD_IMPORT, OVM_MOD_MANAGE, OVM_RESUME, OVM_TAB, OVM_N };   // OVM_TAB: the tabs' row;
-             // OVM_ZONE: the sticks' touch area, their circles or half the screen each (dm_overlay_stick_zone);
+enum { OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_FPS, OVM_SR, OVM_SHARP, OVM_MODE, OVM_EXPORT, OVM_IMPORT, OVM_PAD, OVM_AUDIO, OVM_TOUCH,
+       OVM_ROW_FPS, OVM_ROW_SOC, OVM_ROW_BAT, OVM_ROW_DRV, OVM_ROW_GRAPH, OVM_POS, OVM_COLOUR, OVM_OUTLINE, OVM_SIZE, OVM_ZONE, OVM_EXTERNAL_SIZE, OVM_DISPLAY, OVM_MOD_IMPORT, OVM_MOD_MANAGE, OVM_RESUME, OVM_TAB, OVM_N };   // OVM_TAB: the tabs' row;
+            // OVM_ZONE: the sticks' touch area, their circles or half the screen each (dm_overlay_stick_zone); OVM_DISPLAY: Fit, Fill or Stretch (ov_fit above);
             // OVM_ROW_*: the counter's rows on or off; OVM_POS .. OVM_SIZE: its corner, colour, outline and size, one value on with each press (fpso_step below);
             // OVM_EDIT: the layout editor; OVM_MODE: handheld (performance) or docked (resolution); OVM_EXPORT, OVM_IMPORT: the save manager (saves_android.c);
             // OVM_SR: Super resolution (the present pass upscales the game's picture into a larger window); OVM_SHARP: its Sharpness slider (0 to 100 percent by 25);
-            // OVM_PAD: a controller's face buttons by their position or by their label (front_android.c pad_labels)
+            // OVM_PAD: a controller's face buttons by their position or by their label (front_android.c pad_labels);
+            // OVM_TOUCH: every touch is the game's own touch screen and the gamepad is not drawn (front_android.c g_set_touch, settings.txt touch=)
 #define OVM_TABS 5
-#define OVM_PER_TAB 7   // (a tab's rows: as many for every tab, the panel keeps its size; Audio output sits with the gamepad's settings)
-static const int OVM_TAB_ITEMS[OVM_TABS][OVM_PER_TAB] = {{OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_ZONE, OVM_RUMBLE, OVM_PAD, OVM_AUDIO},
-                                                         {OVM_FPS, OVM_SR, OVM_DISPLAY, OVM_SHARP, OVM_MODE, OVM_EXPORT, OVM_IMPORT},
-                                                         {OVM_ROW_FPS, OVM_ROW_SOC, OVM_ROW_BAT, OVM_ROW_DRV, OVM_ROW_GRAPH, -1, -1},
-                                                         {OVM_POS, OVM_COLOUR, OVM_OUTLINE, OVM_SIZE, -1, -1, -1},
-                                                         {OVM_MOD_IMPORT, OVM_MOD_MANAGE, -1, -1, -1, -1, -1}};
+#define OVM_PER_TAB 8   // (a tab's rows: as many for every tab, the panel keeps its size; Audio output sits with the gamepad's settings)
+static const int OVM_TAB_ITEMS[OVM_TABS][OVM_PER_TAB] = {{OVM_OVERLAY, OVM_TOUCH, OVM_OPACITY, OVM_EDIT, OVM_ZONE, OVM_RUMBLE, OVM_PAD, OVM_AUDIO},
+                                                         {OVM_FPS, OVM_SR, OVM_SHARP, OVM_DISPLAY, OVM_MODE, OVM_EXPORT, OVM_IMPORT, OVM_EXTERNAL_SIZE},
+                                                         {OVM_ROW_FPS, OVM_ROW_SOC, OVM_ROW_BAT, OVM_ROW_DRV, OVM_ROW_GRAPH, -1, -1, -1},
+                                                         {OVM_POS, OVM_COLOUR, OVM_OUTLINE, OVM_SIZE, -1, -1, -1, -1},
+                                                         {OVM_MOD_IMPORT, OVM_MOD_MANAGE, -1, -1, -1, -1, -1, -1}};
 static const char *const OVM_TAB_NAMES_EN[OVM_TABS] = {"Gamepad", "Game", "Counter", "Style", "Mods"};
 static const char *const OVM_TAB_NAMES_ZH[OVM_TABS] = {"手柄", "游戏", "计数", "样式", "模组"};
+int dm_touch_passthrough(void);
 #define OVM_TAB_NAMES (dm_ui_zh() ? OVM_TAB_NAMES_ZH : OVM_TAB_NAMES_EN)
-#define OVP_ROWS (OVM_PER_TAB + 2)
-#define OVM_ROWS 8   // the tabs, a tab's rows (as many for every tab: the panel keeps its size), Resume
+#define OVM_ROWS (OVM_PER_TAB + 2)   // logical row capacity: tabs, body actions, Resume
+#define OVM_VISIBLE 5              // fixed-size body viewport; extra items scroll instead of shrinking all text
+#define OVM_VIEW_ROWS (OVM_VISIBLE + 2)
+#define OVM_SCROLL_UNITS 1024      // fixed-point rows for continuous dragging, with no row snapping
+int dm_menu_scroll_position(void);
+static inline float ov_menu_scroll_rows(int position) { return (float)position / OVM_SCROLL_UNITS; }
+static inline uint64_t ov_menu_raster_key(int state, int position) { return state < 0 ? UINT64_MAX : (uint64_t)(uint32_t)state << 32 | (uint32_t)position; }
 static inline int fpso_step(int o, int item) {   // the options after a press on a menu item: a row's bit flips, the others go to their next value (and round)
     int r = fpso_rows(o), p = fpso_pos(o), c = fpso_colour(o), l = fpso_outline(o), z = fpso_size(o);
     switch (item) {
@@ -268,12 +303,14 @@ static inline int fpso_step(int o, int item) {   // the options after a press on
     }
     return fpso_pack(r, p, c, l, z);
 }
+int dm_menu_external_size_available(void);
 int dm_menu_audio_available(void);
 int dm_menu_mod_available(void);
 int dm_menu_mod_manage_available(void);
 static inline int ov_menu_tabs(void) { return dm_menu_mod_available() || dm_menu_mod_manage_available() ? OVM_TABS : OVM_TABS - 1; }
 static inline int ov_menu_item(int tab, int row) {
-    int item = row == 0 ? OVM_TAB : row == OVP_ROWS - 1 ? OVM_RESUME : row > 0 && row < OVP_ROWS - 1 ? OVM_TAB_ITEMS[(tab % OVM_TABS + OVM_TABS) % OVM_TABS][row - 1] : -1;
+    int item = row == 0 ? OVM_TAB : row == OVM_ROWS - 1 ? OVM_RESUME : row > 0 && row < OVM_ROWS - 1 ? OVM_TAB_ITEMS[(tab % OVM_TABS + OVM_TABS) % OVM_TABS][row - 1] : -1;
+    if (item == OVM_EXTERNAL_SIZE && !dm_menu_external_size_available()) return -1;
     return (item == OVM_AUDIO && !dm_menu_audio_available()) || (item == OVM_MOD_IMPORT && !dm_menu_mod_available()) || (item == OVM_MOD_MANAGE && !dm_menu_mod_manage_available()) ? -1 : item;
 }
 #define OV_MENU_ROW 0.115f   // row height, of the window's height
@@ -282,8 +319,8 @@ static inline int ov_menu_item(int tab, int row) {
 #define OV_OPACITY_MIN 20    // the gamepad's opacity, percent (the Opacity slider, settings.txt opacity=)
 #define OV_OPACITY_MAX 80
 // what the menu shows (-1 = closed): bit 0 the gamepad is on, bit 1 rumble is on, bit 2 docked, bit 3 the frame rate shown, bits 4..7 the highlighted row + 1
-// (0 = none), bit 8 the open tab's first bit, bit 19 its second and bit 27 its third (the Mods tab), bits 9..12 the opacity as steps of 5 from OV_OPACITY_MIN,
-// bits 13..15 the sharpness in 25 percent steps, bit 23 the super resolution is on, bits 20..22 the last export's outcome (OVX_*), bits 24..26 a count of
+// (0 = none), bit 8 the open tab's first bit and bit 19 its second (the Counter and Style tabs), bits 9..12 the opacity as steps of 5 from OV_OPACITY_MIN,
+// bits 13..15 the sharpness in 25 percent steps, bit 23 the super resolution is on, bits 20..22 the last export's outcome (OVX_*), bits 24..27 a count of
 // exports (its name changes with each), bit 28 the face buttons by label, bits 29..30 a count of the counter options' changes (dm_fps_opts: the panel shows
 // them); bit 31 is never set (a negative state reads as "no menu", which is how a closed one is named). Bit 16: the text entry's panel instead (its edit
 // count below); bit 17: the layout editor (OVE_ST_* below); bit 18: the save picker (OVS_ST)
@@ -291,53 +328,62 @@ static inline int ov_menu_item(int tab, int row) {
 int dm_menu_state(void);
 enum { OVX_IDLE, OVX_BUSY, OVX_DONE, OVX_NOSAVE, OVX_FAILED };   // Export save: the button; copying; the export's name; the game has not saved yet; failed
 int dm_save_note(char *out, int cap);   // front_android.c: the outcome (OVX_*) and the last export's name, or why it failed
-static inline float ov_menu_scale(void) { float s = dm_overlay_scale(), fit = 0.92f / (OVM_ROWS * OV_MENU_ROW + 2 * OV_MENU_PAD); return s < fit ? s : fit; }
+static inline float ov_menu_scale(void) { float s = dm_overlay_scale(), fit = 0.92f / (OVM_VIEW_ROWS * OV_MENU_ROW + 2 * OV_MENU_PAD); return s < fit ? s : fit; }
 static inline void ov_menu_rect(float W, float H, float r[4]) {   // x, y, width, height in window pixels
-    float s = ov_menu_scale(), pw = OV_MENU_W * H * s, ph = (OVM_ROWS * OV_MENU_ROW + 2 * OV_MENU_PAD) * H * s;
+    float s = ov_menu_scale(), pw = OV_MENU_W * H * s, ph = (OVM_VIEW_ROWS * OV_MENU_ROW + 2 * OV_MENU_PAD) * H * s;
     if (pw > W * 0.96f) pw = W * 0.96f;
     r[0] = (W - pw) / 2; r[1] = (H - ph) / 2; r[2] = pw; r[3] = ph;
 }
-static inline void ov_menu_rowrect(const float p[4], float slot, float r[4]) {   // row's rectangle in the panel p
-    float u = p[3] / (OVM_ROWS * OV_MENU_ROW + 2 * OV_MENU_PAD);
+static inline void ov_menu_rowrect(const float p[4], float slot, float r[4]) {
+    float u = p[3] / (OVM_VIEW_ROWS * OV_MENU_ROW + 2 * OV_MENU_PAD);
     r[0] = p[0] + OV_MENU_PAD * u; r[1] = p[1] + (OV_MENU_PAD + slot * OV_MENU_ROW) * u; r[2] = p[2] - 2 * OV_MENU_PAD * u; r[3] = OV_MENU_ROW * u;
 }
-static inline int ov_menu_row_at(float x, float y, float W, float H) {   // the row under (x, y): 0..OVM_ROWS-1, -1 the panel elsewhere, -2 outside it
+static inline int ov_menu_row_at(float x, float y, float W, float H) {   // the row under (x, y): 0..OVM_VIEW_ROWS-1, -1 the panel elsewhere, -2 outside it
     float r[4]; ov_menu_rect(W, H, r);
     if (x < r[0] || x >= r[0] + r[2] || y < r[1] || y >= r[1] + r[3]) return -2;
     float q[4]; ov_menu_rowrect(r, 0, q); int i = (int)floorf((y - q[1]) / q[3]);
-    return i >= 0 && i < OVM_ROWS ? i : -1;
+    return i >= 0 && i < OVM_VIEW_ROWS ? i : -1;
 }
-static inline int ov_menu_tab_at(float x, const float p[4]) { float r[4]; int n = ov_menu_tabs(); ov_menu_rowrect(p, 0, r); int t = (int)((x - r[0]) / (r[2] / n)); return t < 0 ? 0 : t >= n ? n - 1 : t; }
-typedef struct { float p[4], header[4], view[4], footer[4], row, scroll, maxscroll, dp; int count, stacked; } ov_pause;
-static inline void ov_pause_layout(float W, float H, int dpi, int tab, float scroll, ov_pause *l) {
-    float dp = dpi > 0 && dpi < 0xfffe ? dpi / 160.0f : 1.0f, margin = 12 * dp;
-    int n = OVM_PER_TAB; while (n > 0 && ov_menu_item(tab, n) < 0) n--;
-    float w = fminf(600 * dp, fmaxf(1, W - 2 * margin));
-    l->stacked = w < 400 * dp; l->row = (l->stacked ? 88 : 64) * dp; l->count = n; l->dp = dp;
-    float chrome = 56 * dp, pad = 12 * dp, h = fminf(fmaxf(1, H - 2 * margin), 2 * (chrome + pad) + n * l->row);
-    l->p[0] = (W - w) / 2; l->p[1] = (H - h) / 2; l->p[2] = w; l->p[3] = h;
-    float hh = fminf(chrome, fmaxf(0, (h - 2 * pad) / 2));
-    l->header[0] = l->footer[0] = l->view[0] = l->p[0] + pad;
-    l->header[2] = l->footer[2] = l->view[2] = fmaxf(0, w - 2 * pad);
-    l->header[1] = l->p[1] + pad; l->header[3] = hh;
-    l->footer[1] = l->p[1] + h - pad - hh; l->footer[3] = hh;
-    l->view[1] = l->header[1] + hh; l->view[3] = fmaxf(0, l->footer[1] - l->view[1]);
-    l->maxscroll = fmaxf(0, n * l->row - l->view[3]); l->scroll = fminf(l->maxscroll, fmaxf(0, scroll));
+static inline int ov_menu_body_count(int tab) {
+    int n = 0; for (int row = 1; row < OVM_ROWS - 1; row++) n += ov_menu_item(tab, row) >= 0; return n;
 }
-static inline void ov_pause_rowrect(const ov_pause *l, int row, float r[4]) {
-    if (row == 0 || row == OVP_ROWS - 1) { const float *q = row == 0 ? l->header : l->footer; for (int i = 0; i < 4; i++) r[i] = q[i]; return; }
-    r[0] = l->view[0]; r[1] = l->view[1] + (row - 1) * l->row - l->scroll; r[2] = l->view[2]; r[3] = l->row;
-}
-static inline int ov_pause_row_at(const ov_pause *l, float x, float y) {
-    if (x < l->p[0] || x >= l->p[0] + l->p[2] || y < l->p[1] || y >= l->p[1] + l->p[3]) return -2;
-    if (x < l->view[0] || x >= l->view[0] + l->view[2]) return -1;
-    if (y >= l->header[1] && y < l->header[1] + l->header[3]) return 0;
-    if (y >= l->footer[1] && y < l->footer[1] + l->footer[3]) return OVP_ROWS - 1;
-    if (y >= l->view[1] && y < l->view[1] + l->view[3]) { int row = 1 + (int)((y - l->view[1] + l->scroll) / l->row); return row <= l->count ? row : -1; }
+static inline int ov_menu_scroll_limit(int tab) { int n = ov_menu_body_count(tab) - OVM_VISIBLE; return n > 0 ? n : 0; }
+static inline int ov_menu_body_row(int tab, int index) {
+    int n = 0; for (int row = 1; row < OVM_ROWS - 1; row++) if (ov_menu_item(tab, row) >= 0 && n++ == index) return row;
     return -1;
 }
-static inline void ov_pause_track(const ov_pause *l, int row, float t[3]) { float r[4]; ov_pause_rowrect(l, row, r); t[0] = r[0] + r[2] * (l->stacked ? 0.10f : 0.48f); t[1] = r[1] + r[3] * (l->stacked ? 0.72f : 0.5f); t[2] = r[2] * (l->stacked ? 0.70f : 0.36f); }
-static inline int ov_pause_pct(float x, const ov_pause *l, int row) { float t[3]; ov_pause_track(l, row, t); return (int)lroundf(fmaxf(0, fminf(1, (x - t[0]) / t[2])) * 100); }
+static inline int ov_menu_body_index(int tab, int row) {
+    int n = 0; for (int r = 1; r < OVM_ROWS - 1; r++) if (ov_menu_item(tab, r) >= 0) { if (r == row) return n; n++; }
+    return -1;
+}
+static inline float ov_menu_scroll_slot(int tab, float offset, int row) {
+    return row == 0 ? 0 : row == OVM_ROWS - 1 ? OVM_VIEW_ROWS - 1 : 1 + ov_menu_body_index(tab, row) - offset;
+}
+static inline int ov_menu_scroll_rowrect(const float p[4], int tab, float offset, int row, float r[4]) {
+    if (ov_menu_item(tab, row) < 0) return 0;
+    float slot = ov_menu_scroll_slot(tab, offset, row); ov_menu_rowrect(p, slot, r);
+    return row == 0 || row == OVM_ROWS - 1 || (slot + 1 > 1 && slot < OVM_VIEW_ROWS - 1);
+}
+static inline int ov_menu_scroll_row_at(float x, float y, float W, float H, int tab, float offset) {
+    float p[4], r[4]; ov_menu_rect(W, H, p);
+    if (x < p[0] || x >= p[0] + p[2] || y < p[1] || y >= p[1] + p[3]) return -2;
+    ov_menu_rowrect(p, 0, r); float slot = (y - r[1]) / r[3];
+    if (slot < 0 || slot >= OVM_VIEW_ROWS) return -1;
+    if (slot < 1) return 0;
+    if (slot >= OVM_VIEW_ROWS - 1) return OVM_ROWS - 1;
+    return ov_menu_body_row(tab, (int)floorf(slot - 1 + offset));
+}
+static inline float ov_menu_scroll_reveal(int tab, float offset, int row) {
+    int n = 0; for (int r = 1; r < OVM_ROWS - 1; r++) if (ov_menu_item(tab, r) >= 0) {
+        if (r == row) { if (n < offset) offset = n; else if (n + 1 > offset + OVM_VISIBLE) offset = n - OVM_VISIBLE + 1; break; } n++;
+    }
+    int limit = ov_menu_scroll_limit(tab); return offset < 0 ? 0 : offset > limit ? limit : offset;
+}
+static inline int ov_menu_scroll_drag(int tab, int start, float delta_rows) {
+    int value = start + (int)lroundf(delta_rows * OVM_SCROLL_UNITS), limit = ov_menu_scroll_limit(tab) * OVM_SCROLL_UNITS;
+    return value < 0 ? 0 : value > limit ? limit : value;
+}
+static inline int ov_menu_tab_at(float x, const float p[4]) { float r[4]; ov_menu_rowrect(p, 0, r); int n = ov_menu_tabs(), t = (int)((x - r[0]) / (r[2] / n)); return t < 0 ? 0 : t >= n ? n - 1 : t; }
 // the Opacity slider's track in its row (x, y of its left end's centre line, width): the right part of the row, room for the value after it
 static inline void ov_menu_track(const float p[4], float row, float t[3]) { float r[4]; ov_menu_rowrect(p, row, r); t[0] = r[0] + r[2] * 0.40f; t[1] = r[1] + r[3] / 2; t[2] = r[2] * 0.44f; }
 static inline int ov_menu_track_value(float x, const float p[4], float row) {   // the opacity a finger at x sets, whole 5 percents
@@ -378,12 +424,12 @@ static inline int ov_ed_button_at(float x, float y, const float p[4], int first,
 }
 
 // ---- the save picker (front_android.c, from the menu's Import save): the pause menu's panel and rows, with what front_android.c puts in each row: the saves in
-// saves/ newest first, OVM_ROWS - 2 to a page (left and right page), then the confirmation, then the note that the game closes. dm_menu_state: bit 18, bits 4..7
+// saves/ newest first, OVM_VIEW_ROWS - 2 to a page (left and right page), then the confirmation, then the note that the game closes. dm_menu_state: bit 18, bits 4..7
 // the highlighted row + 1, bits 20..27 the picker's edit count (a page, a confirmation) ----
 #define OVS_ST 0x40000
 enum { OVS_EMPTY, OVS_TITLE, OVS_ITEM, OVS_NOTE, OVS_BUTTON, OVS_BACK };   // a row: nothing; the title (left) and the page (right); a save (its name, its size);
 typedef struct { int style; char left[80], right[40]; } ov_srow;            // a line of text; a button (the import); Back or Cancel, centred as Resume is
-int dm_save_rows(ov_srow rows[OVM_ROWS]);   // front_android.c: the picker's rows, 0 when it is not open
+int dm_save_rows(ov_srow rows[OVM_VIEW_ROWS]);   // front_android.c: the picker's rows, 0 when it is not open
 
 // ---- the text entry's keyboard (front_android.c front_text_input, drawn by gfx_vk_present.c ov_text_panel), in the pause menu's panel rectangle ----
 // Four rows of ten character keys and a row of four wide ones; p is the panel's rectangle (x, y, width, height: the window's for touches, the raster's for drawing).
