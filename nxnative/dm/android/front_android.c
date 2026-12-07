@@ -1631,7 +1631,6 @@ static void *host_thread(void *a) {
     (void)a;
     if (g_runtime_class) {
         JavaVM *vm = g_act->vm; JNIEnv *env;
-        LOG("[runtime] preparing bundled runtime");
         if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) {
             LOG("[RED] runtime preparation failed: cannot attach to the Java VM"); g_quit = 1; return NULL;
         }
@@ -1649,7 +1648,6 @@ static void *host_thread(void *a) {
         runtime_default("DM_VK_SHADERS", "shaders.dmsv");
         runtime_default("DM_SHARED_FONT_EXT", "nintendo_ext.ttf");
         runtime_default("DM_FPS_LOCKS", "fpslock.tsv");
-        LOG("[runtime] bundled runtime ready: %s", g_runtime);
     }
     if (g_mod_start) {
         JavaVM *vm = g_act->vm; JNIEnv *env;
@@ -1672,6 +1670,36 @@ static void *host_thread(void *a) {
     { void hlecount_flush(void); hlecount_flush(); }   // DM_HLECOUNT: nnMain's normal return also leaves by _exit, which does not run atexit
     dm_perf_gpu_release();   // the game ended itself: the device-wide KGSL property outlives the process (perf_android.c)
     _exit(rc);
+}
+static void env_asset(AAssetManager *mgr, const char *name) {   // profile runtime defaults bundled in the APK, applied before env.txt so external overrides win
+    if (!mgr) return;
+    AAsset *asset = AAssetManager_open(mgr, name, AASSET_MODE_BUFFER);
+    if (!asset) return;
+    off_t len = AAsset_getLength(asset);
+    if (len > 0 && len < 65536) {
+        char *buf = malloc((size_t)len + 1);
+        if (buf) {
+            int got = AAsset_read(asset, buf, (size_t)len);
+            if (got > 0) {
+                buf[got] = 0;
+                char *cur = buf;
+                while (*cur) {
+                    char *nl = strchr(cur, '\n');
+                    if (nl) *nl = 0;
+                    char *e = cur + strlen(cur);
+                    while (e > cur && (e[-1] == '\r' || e[-1] == ' ')) *--e = 0;
+                    if (cur[0] && cur[0] != '#') {
+                        char *eq = strchr(cur, '=');
+                        if (eq && eq > cur) { *eq = 0; setenv(cur, eq + 1, 0); }
+                    }
+                    if (!nl) break;
+                    cur = nl + 1;
+                }
+            }
+            free(buf);
+        }
+    }
+    AAsset_close(asset);
 }
 static void env_file(const char *path) {   // KEY=VALUE per line (# comments): switches without rebuilding, as the iOS app's Documents/env.txt
     FILE *f = fopen(path, "r"); char line[1024], rows[4096] = ""; size_t n = 0; int nrows = 0;
@@ -1820,13 +1848,13 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
     if (!freopen(p, "w", stderr)) __android_log_print(ANDROID_LOG_ERROR, "dmhost", "cannot write %s", p);
     setvbuf(stderr, NULL, _IOLBF, 0);
     log_build_line(sdk);
-    LOG("[runtime] startup title=%s host_compiled=%s %s", DM_GAME_ID, __DATE__, __TIME__);
     if (act->internalDataPath && *act->internalDataPath) vk_set_internal_dir(act->internalDataPath);
     setenv("DM_ROOT", g_root, 1);
     snprintf(p, sizeof p, "%s/RomFS", g_root); setenv("DM_ROMFS", p, 0);
     snprintf(p, sizeof p, "%s/save", act->internalDataPath); mkdir(p, 0700); setenv("DM_SAVE", p, 0);
     snprintf(p, sizeof p, "%s/temp", act->internalDataPath); mkdir(p, 0700); setenv("DM_TEMP", p, 0);
     snprintf(p, sizeof p, "%s/shaders.dmsv", g_root); setenv("DM_VK_SHADERS", p, 0);
+    env_asset(act->assetManager, "runtime/profile_env.txt");
     snprintf(p, sizeof p, "%s/env.txt", g_root); env_file(p);
     select_game_language(env);
     AAsset *bundle = AAssetManager_open(act->assetManager, "runtime/manifest.json", AASSET_MODE_STREAMING);

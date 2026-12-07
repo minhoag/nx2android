@@ -1,9 +1,17 @@
 package org.nx2a;
 
+import android.app.ActivityManager;
+import android.app.Application;
+import android.app.ApplicationExitInfo;
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
+import android.os.Process;
 import android.system.Os;
+import android.util.Log;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -22,6 +30,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.zip.ZipEntry;
@@ -29,7 +38,8 @@ import java.util.zip.ZipInputStream;
 
 final class DriverStore {
     private static final Object LOCK = new Object();
-    private static final String DIR = "gpu_driver", CFG = "config.txt";
+    private static final String DIR = "gpu_driver", CFG = "config.txt", SESSION = "last_session.txt";
+    private static final String META_BUNDLED_DRIVER = "org.nx2a.bundled_driver_name";
     private static final long MAX_BYTES = 64L * 1024 * 1024;
     private static final int MAX_META = 64 * 1024, MAX_CFG = 4096, MAX_ENTRIES = 64;
     private static final String[] HOOKS = {
@@ -55,14 +65,15 @@ final class DriverStore {
             this.slotName = slotName;
         }
 
-        String summary() {
-            if (mode == Mode.SYSTEM) return "System GPU driver (override)";
+        String summary(Context context) {
+            if (mode == Mode.SYSTEM) return "System Default";
             if (mode == Mode.CUSTOM) {
                 return displayName != null && !displayName.equals(libraryName)
                         ? "Imported: " + displayName + " (" + libraryName + ")"
                         : "Imported: " + libraryName;
             }
-            return "Build default (bundled or system)";
+            String bundled = bundledDriverName(context);
+            return bundled != null ? bundled : "System Default";
         }
     }
 
@@ -76,8 +87,19 @@ final class DriverStore {
         return true;
     }
 
-    static boolean isLaunchPinned() {
-        synchronized (LOCK) { return launchPinned; }
+    static String bundledDriverName(Context context) {
+        try {
+            ApplicationInfo info = context.getPackageManager()
+                    .getApplicationInfo(context.getPackageName(), PackageManager.GET_META_DATA);
+            Bundle meta = info != null ? info.metaData : null;
+            String name = meta != null ? meta.getString(META_BUNDLED_DRIVER) : null;
+            if (name != null) {
+                name = name.trim();
+                if (!name.isEmpty()) return name;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     static void pinLaunchSlot(Context context) {
@@ -85,12 +107,144 @@ final class DriverStore {
         synchronized (LOCK) {
             if (!launchPinned) {
                 State st = loadLocked(context);
+                if (Build.VERSION.SDK_INT >= 30) {
+                    st = handleApi30LaunchLocked(context, st);
+                }
                 pinnedSlot = st.mode == Mode.CUSTOM ? st.slotName : null;
                 launchPinned = true;
                 scheduleCleanup = true;
             }
         }
         if (scheduleCleanup) cleanupStaleAsync(context);
+    }
+
+    private static final class SessionMarker {
+        final int pid;
+        final String proc, slot;
+        final long startMs;
+
+        SessionMarker(int pid, String proc, long startMs, String slot) {
+            this.pid = pid;
+            this.proc = proc;
+            this.startMs = startMs;
+            this.slot = slot;
+        }
+    }
+
+    private static final class Api30ExitCheck {
+        private static final long CLOCK_SKEW_MS = 5_000L;
+        private static final long FUTURE_SKEW_MS = 60_000L;
+
+        static String currentProcessName(Context context) {
+            String name = Application.getProcessName();
+            return (name != null && !name.isEmpty()) ? name : context.getPackageName();
+        }
+
+        static boolean didPreviousSessionCrash(Context context, SessionMarker prev,
+                                               int currentPid, String currentProc, long nowMs) {
+            if (prev == null || prev.pid <= 0 || prev.pid == currentPid) return false;
+            if (prev.proc == null || !prev.proc.equals(currentProc) || prev.startMs <= 0) return false;
+            ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return false;
+            List<ApplicationExitInfo> reasons;
+            try {
+                reasons = am.getHistoricalProcessExitReasons(context.getPackageName(), prev.pid, 0);
+            } catch (RuntimeException e) {
+                Log.e("nx2a", "[RED] Failed to query process exit history", e);
+                return false;
+            }
+            if (reasons == null || reasons.isEmpty()) return false;
+            ApplicationExitInfo match = null;
+            for (ApplicationExitInfo info : reasons) {
+                if (info == null || info.getPid() != prev.pid) continue;
+                if (!prev.proc.equals(info.getProcessName())) continue;
+                long ts = info.getTimestamp();
+                if (ts < prev.startMs - CLOCK_SKEW_MS || ts > nowMs + FUTURE_SKEW_MS) continue;
+                if (match != null) return false; // ambiguous exit history
+                match = info;
+            }
+            if (match == null) return false;
+            int reason = match.getReason();
+            return reason == ApplicationExitInfo.REASON_CRASH_NATIVE
+                    || reason == ApplicationExitInfo.REASON_CRASH;
+        }
+    }
+
+    private static State handleApi30LaunchLocked(Context context, State st) {
+        SessionMarker prev = readSessionMarkerLocked(context);
+        int currentPid = Process.myPid();
+        String currentProc = Api30ExitCheck.currentProcessName(context);
+        long nowMs = System.currentTimeMillis();
+
+        if (st.mode == Mode.CUSTOM && prev != null && st.slotName.equals(prev.slot)
+                && Api30ExitCheck.didPreviousSessionCrash(context, prev, currentPid, currentProc, nowMs)) {
+            clearSessionMarkerLocked(context);
+            try {
+                State reverted = setSystemLocked(context);
+                Log.w("nx2a", "Previous custom GPU driver session crashed; reverted to System Default");
+                return reverted;
+            } catch (Exception e) {
+                Log.e("nx2a", "[RED] Failed to revert crashed GPU driver to System Default", e);
+                return st;
+            }
+        }
+
+        if (st.mode == Mode.CUSTOM) {
+            try {
+                Path root = ensureRoot(context);
+                String content = "pid=" + currentPid
+                        + "\nproc=" + currentProc
+                        + "\nstart=" + nowMs
+                        + "\nslot=" + st.slotName + "\n";
+                writeFileAtomic(root, SESSION, content);
+            } catch (Exception e) {
+                Log.e("nx2a", "[RED] Failed to record GPU driver session marker", e);
+            }
+        } else {
+            clearSessionMarkerLocked(context);
+        }
+        return st;
+    }
+
+    private static SessionMarker readSessionMarkerLocked(Context context) {
+        try {
+            Path root = context.getFilesDir().toPath().resolve(DIR);
+            Path file = root.resolve(SESSION);
+            if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)
+                    || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
+                    || Files.size(file) > MAX_CFG) {
+                return null;
+            }
+            byte[] raw;
+            try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+                raw = readBounded(in, MAX_CFG, "Driver session marker too large");
+            }
+            int pid = -1;
+            long startMs = -1;
+            String proc = "", slot = "";
+            for (String ln : new String(raw, StandardCharsets.UTF_8).split("\n")) {
+                ln = ln.trim();
+                if (ln.startsWith("pid=")) pid = Integer.parseInt(ln.substring(4));
+                else if (ln.startsWith("proc=")) proc = ln.substring(5);
+                else if (ln.startsWith("start=")) startMs = Long.parseLong(ln.substring(6));
+                else if (ln.startsWith("slot=")) slot = ln.substring(5);
+            }
+            if (pid > 0 && startMs > 0 && !proc.isEmpty() && validSlot(slot)) {
+                return new SessionMarker(pid, proc, startMs, slot);
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static void clearSessionMarkerLocked(Context context) {
+        try {
+            Path root = context.getFilesDir().toPath().resolve(DIR);
+            if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return;
+            Path file = root.resolve(SESSION);
+            if (!Files.isSymbolicLink(file)) Files.deleteIfExists(file);
+        } catch (IOException ignored) {
+        }
     }
 
     static void cleanupStaleAsync(Context context) {
@@ -151,11 +305,16 @@ final class DriverStore {
 
     static State setSystem(Context context) throws Exception {
         synchronized (LOCK) {
-            Path root = ensureRoot(context);
-            writeConfigAtomic(root, "mode=system\n");
-            cleanupSlots(root, null);
-            return new State(Mode.SYSTEM, null, null, null);
+            return setSystemLocked(context);
         }
+    }
+
+    private static State setSystemLocked(Context context) throws Exception {
+        Path root = ensureRoot(context);
+        writeConfigAtomic(root, "mode=system\n");
+        clearSessionMarkerLocked(context);
+        cleanupSlots(root, null);
+        return new State(Mode.SYSTEM, null, null, null);
     }
 
     static State resetDefault(Context context) throws Exception {
@@ -164,6 +323,7 @@ final class DriverStore {
             if (Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
                 Path cfg = root.resolve(CFG);
                 if (!Files.isSymbolicLink(cfg)) Files.deleteIfExists(cfg);
+                clearSessionMarkerLocked(context);
                 cleanupSlots(root, null);
             }
             return new State(Mode.DEFAULT, null, null, null);
@@ -286,6 +446,7 @@ final class DriverStore {
                 Os.rename(stage.toString(), slotDir.toString());
                 renamed = true;
                 writeConfigAtomic(root, "mode=custom\nslot=" + slotName + "\nlib=" + libName + "\nname=" + displayName + "\n");
+                clearSessionMarkerLocked(context);
                 published = true;
                 cleanupSlots(root, slotName);
                 return new State(Mode.CUSTOM, libName, displayName, slotName);
@@ -308,15 +469,19 @@ final class DriverStore {
     }
 
     private static void writeConfigAtomic(Path root, String content) throws Exception {
-        Path cfg = root.resolve(CFG), tmp = root.resolve("config." + UUID.randomUUID() + ".tmp");
-        if (Files.isSymbolicLink(cfg)) throw new IOException("Unsafe private GPU driver config");
+        writeFileAtomic(root, CFG, content);
+    }
+
+    private static void writeFileAtomic(Path root, String fileName, String content) throws Exception {
+        Path target = root.resolve(fileName), tmp = root.resolve(fileName + "." + UUID.randomUUID() + ".tmp");
+        if (Files.isSymbolicLink(target)) throw new IOException("Unsafe private GPU driver file: " + fileName);
         try {
             try (FileOutputStream out = new FileOutputStream(tmp.toFile())) {
                 out.write(content.getBytes(StandardCharsets.UTF_8));
                 out.getFD().sync();
             }
             Os.chmod(tmp.toString(), 0600);
-            Files.move(tmp, cfg, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } finally {
             try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
         }

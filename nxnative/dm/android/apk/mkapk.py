@@ -15,6 +15,7 @@ _p.add_argument('--asset', action='append', default=[], metavar='NAME=FILE', hel
 _p.add_argument('--dex', help='optional classes.dex for a custom NativeActivity')
 _p.add_argument('--activity', default='android.app.NativeActivity', help='NativeActivity class name')
 _p.add_argument('--driver-import', action='store_true', help='package LaunchActivity as launcher for in-app GPU driver import (requires --dex and libadrenotools hooks)')
+_p.add_argument('--bundled-driver-name', default='', help='friendly display name of the bundled Vulkan driver (stored as org.nx2a.bundled_driver_name metadata)')
 _p.add_argument('--release', action='store_true', help='not debuggable')
 _p.add_argument('--game-mode-performance', action='store_true', help='declare Performance Game Mode (requires the native NVN pacing policy)')
 _p.add_argument('--version-code', type=int, default=1, help='versionCode: a later port of the game must have a higher one to install over it')
@@ -76,6 +77,8 @@ MANIFEST = ('manifest', [(False, 'package', PKG), (True, 'versionCode', ARGS.ver
         ('meta-data', [(True, 'name', 'android.game_mode_config'), (True, 'resource', ('ref', GAME_MODE_ID))], []),
         ('meta-data', [(True, 'name', 'com.android.app.gamemode.performance.enabled'), (True, 'value', True)], []),   # Android 12, before XML config
         ] if ARGS.game_mode_performance else []) + ([
+        ('meta-data', [(True, 'name', 'org.nx2a.bundled_driver_name'), (True, 'value', ARGS.bundled_driver_name)], []),
+        ] if ARGS.bundled_driver_name else []) + ([
         ('activity', [(True, 'name', 'org.nx2a.LaunchActivity'), (True, 'exported', True), (True, 'launchMode', 2), (True, 'configChanges', ('hex', CONFIG_CHANGES))], [
             ('meta-data', [(True, 'name', 'org.nx2a.game_activity'), (True, 'value', ARGS.activity)], []),
             ('intent-filter', [], [

@@ -118,6 +118,31 @@ def driver_lib_name(path):
     return name if name.startswith('lib') else f'lib{name}'
 
 
+def driver_display_name(path):
+    """Friendly display name for a bundled Vulkan driver .so, stored in APK metadata (org.nx2a.bundled_driver_name)."""
+    p = Path(path)
+    meta = p.parent / 'meta.json'
+    if meta.is_file():
+        try:
+            info = json.loads(meta.read_text(encoding='utf-8'))
+            name = str(info.get('name') or '').strip()
+            ver = str(info.get('driverVersion') or '').strip()
+            if name:
+                return name if (not ver or ver.lower() in name.lower()) else f'{name} {ver}'
+        except (OSError, ValueError):
+            pass
+    try:
+        data = p.read_bytes()
+        m = re.search(rb'Mesa (\d+\.\d+\.\d+)', data)
+        if m and (b'turnip' in data.lower() or b'freedreno' in data.lower() or 'turnip' in p.name.lower() or 'freedreno' in p.name.lower()):
+            return f'TURNIP {m.group(1).decode("ascii")}'
+    except OSError:
+        pass
+    stem = p.stem
+    if stem.startswith('lib'): stem = stem[3:]
+    return stem or p.name
+
+
 def app_stem(g, name):   # the file name of the APK and the data pack: the profile's iOS IPA name without .ipa (NeoTheWorldEndsWithYou)
     ipa = g.get('ipa') or nsp.ipa_name(name, g.title_id)
     return ipa[:-4] if ipa.endswith('.ipa') else ipa
@@ -945,77 +970,6 @@ class Port:
         try: adb.shell(f'rm -rf {self.ODEV}', check=False)
         except AdbError as e: say(f'the Oodle decoder left on the device ({e}): {self.ODEV}')
 
-    def device_ue3(self):
-        """Decode indexed UE3 package regions in bounded jobs, publishing only complete output."""
-        import struct, zlib
-        def digest(path):
-            h = hashlib.sha256()
-            with open(path, 'rb') as f:
-                for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
-            return h.hexdigest()
-        for v, packages in self.ue3_packages.items():
-            if not packages: continue
-            root = self.dirs[v] / 'RomFS'
-            dest = self.dirs[v] / 'ue3_shader_cache'
-            inputs = [(p.relative_to(root).as_posix(), digest(p), n) for p, (n, _, _) in packages]
-            key = nsp.fingerprint('ue3-wide-cache-v2', inputs,
-                                  ('files', [Path(__file__), DM / 'gfx/tools/ue3.py', DM / 'android/build.py'] + sorted((DM / 'host').glob('*.c')) + sorted(self.patched.glob('*.patched.bin'))))
-            stamp = dest / 'stamp.json'
-            if stamp.is_file():
-                saved = json.loads(stamp.read_text(encoding='utf-8'))
-                if saved.get('format') == 2 and saved['key'] == key and [r for r, _ in saved['files']] == [r for r, _, _ in inputs] and all((dest / r).is_file() and digest(dest / r) == h for r, h in saved['files']): continue
-            if not self.tools.get('adb'): raise BuildError(f'UE3 package decoding needs adb and an Android device: {NO_ADB}')
-            out = dest.with_name(dest.name + '.partial')
-            nsp.rmtree(out); out.mkdir(parents=True)
-            tmp = self.work / 'tmp/ue3'; nsp.rmtree(tmp); tmp.mkdir(parents=True)
-            pending, total = [], 0
-            def flush():
-                nonlocal pending, total
-                if not pending: return
-                job, result = tmp / 'job.bin', tmp / 'job.out'
-                with job.open('wb') as f:
-                    f.write(b'DMOJ' + struct.pack('<I', len(pending)))
-                    for target, data, raw in pending: f.write(struct.pack('<II', len(data), raw) + data)
-                self.device_oodle_job(job, result)
-                with result.open('rb') as f:
-                    if f.read(8) != b'DMOR' + struct.pack('<I', len(pending)): raise BuildError('UE3 decoder returned the wrong record count')
-                    for target, _, raw in pending:
-                        word = f.read(4)
-                        if len(word) != 4 or struct.unpack('<I', word)[0] != raw: raise BuildError(f'UE3 decoder failed for {target}')
-                        data = f.read(raw)
-                        if len(data) != raw: raise BuildError(f'UE3 decoder returned a short block for {target}')
-                        with target.open('ab') as dst: dst.write(data)
-                    if f.read(1): raise BuildError('UE3 decoder returned trailing bytes')
-                result.unlink(); pending, total = [], 0
-            for path, (size, prefix, blocks) in packages:
-                target = out / path.relative_to(root)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with path.open('rb') as src:
-                    with target.open('wb') as dst: dst.write(src.read(prefix))
-                    for off, stored, raw in blocks:
-                        src.seek(off); data = src.read(stored)
-                        if len(data) != stored: raise BuildError(f'{path}: short UE3 block')
-                        if stored == raw:
-                            flush()
-                            with target.open('ab') as dst: dst.write(data)
-                        elif len(data) >= 2 and data[0] & 15 == 8 and data[0] >> 4 <= 7 and int.from_bytes(data[:2], 'big') % 31 == 0:
-                            flush()
-                            decoded = zlib.decompress(data)
-                            if len(decoded) != raw: raise BuildError(f'{path}: UE3 zlib block size mismatch')
-                            with target.open('ab') as dst: dst.write(decoded)
-                        else:
-                            if data[0] not in (0x8c, 0xcc): raise BuildError(f'{path}: unsupported UE3 compression header {data[:2].hex()}')
-                            if raw > 16 << 20 or stored > 16 << 20: raise BuildError(f'{path}: UE3 block exceeds the 16 MiB job limit')
-                            if total + raw > 16 << 20: flush()
-                            pending.append((target, data, raw)); total += raw
-            flush()
-            for r, _, size in inputs:
-                if (out / r).stat().st_size != size: raise BuildError(f'{r}: UE3 cache size mismatch')
-            files = [(r, digest(out / r)) for r, _, _ in inputs]
-            (out / 'stamp.json').write_text(json.dumps({'format': 2, 'key': key, 'files': files}), encoding='utf-8')
-            nsp.swap_in(out, dest); nsp.rmtree(tmp)
-            say(f'{v}: decoded {len(files):,} UE3 packages')
-
     def mac_oodle(self):
         """The game's own Oodle decoder in the Mac host (hle_oodle.c DM_OODLE_SERVE over a pipe), so a port on macOS needs no device: the split gives each Oodle entry of a
         GFPAK / Trinity file to this process while it scans the pack. DM_OODLE_HOST is the host built for this profile; DM_OODLE_MODULES the modules patched for it (not the
@@ -1254,9 +1208,13 @@ class Port:
         self.runtime_bundle, runtime_assets = None, []
         if not self.o.external_runtime:   # bundled: modules, shaders, button font and fpslock ride in the APK; --external-runtime leaves them in the data pack
             _, font_files = self.button_font()
+            romfs, _, overrides = self.prepare_romfs()
+            expected_identity = datapack.data_identity(romfs, overrides)
+            migrations = runtimebundle.load_migrations(self.g.dir, self.package, self.ap.id, self.pkg_ver, expected_identity)
             _, self.runtime_bundle, runtime_assets = runtimebundle.build(
                 self.aw / 'runtime-bundle', self.patched, self.dmsv, font_files, self.fps_files,
-                self.package, self.ap.id, self.pkg_ver, self.profile_h)
+                self.package, self.ap.id, self.pkg_ver, self.profile_h,
+                data_identity=expected_identity, migrations=migrations, profile_env=self.ap.env)
         driver = self.o.vulkan_driver
         if driver and driver.name != driver_lib_name(driver):   # packed under a lib*.so name (driver_lib_name), copied beside the host library
             driver = self.so.parent / driver_lib_name(driver); shutil.copyfile(self.o.vulkan_driver, driver)
@@ -1268,10 +1226,11 @@ class Port:
             raise BuildError(f'libadrenotools hooks missing ({", ".join(missing)})')
         external = self.external_activity()
         driver_import = ['--driver-import'] if adrenotools else []
+        bundled_driver_meta = ['--bundled-driver-name', driver_display_name(self.o.vulkan_driver)] if driver else []
         extra_sos = ([driver] if driver else []) + (adrenotools if (driver or driver_import) else [])
         nsp.run([PY, DM / 'android/apk/mkapk.py', self.so, self.apk_path, paths.signing_key(), '--package', self.package, '--label', self.app_name, '--lib', 'dmhost',
                  '--version-code', str(code), '--version-name', self.display]
-                + (['--landscape'] if self.ap.landscape else []) + icon + self.theme() + self.ui_font() + external + driver_import + ([] if self.o.debug else ['--release'])
+                + (['--landscape'] if self.ap.landscape else []) + icon + self.theme() + self.ui_font() + external + driver_import + bundled_driver_meta + ([] if self.o.debug else ['--release'])
                 + runtime_assets + (['--game-mode-performance'] if getattr(self, 'gl', None) is False else [])   # only NVN implements the mode's pacing policy; GL keeps OEM interventions
                 + [a for f in extra_sos for a in ('--extra-so', str(f))],
                 self.logs / 'android_apk.log', env=self.env)
@@ -1335,15 +1294,10 @@ class Port:
         top = Image.new('RGBA', (layer, layer)); top.paste(art.resize((shown, shown), Image.LANCZOS), ((layer - shown) // 2,) * 2); top.save(fg)
         return ['--icon', plain, '--icon-fg', fg, '--icon-bg', bg]
 
-    # ---- data: the files the app reads from its files folder ----
-    def data(self):
-        PROG.stage('data pack', step='button-icon font')
-        external = self.o.external_runtime
-        font_env, font_files = self.button_font() if external else ([], {})
-        if self.o.shared_font:   # the host serves it for every shared-font type but the button icons (hle_sdk16.c font_get)
-            font_env, font_files = font_env + [f'DM_SHARED_FONT={datapack.files_folder(self.package)}/standard.ttf'], {**font_files, 'standard.ttf': self.o.shared_font}
-        if external: font_files = {**font_files, **self.fps_files}   # fpslock.tsv beside the button font; bundled mode keeps both in the APK
-        dst = self.o.out / f'{app_stem(self.g, self.app_name)}-data'
+    def prepare_romfs(self):
+        """Prepare RomFS overrides and optional zstd compression once so the APK's data_identity and the data pack use the exact same staged tree."""
+        cached = getattr(self, '_prepared_romfs', None)
+        if cached is not None: return cached
         romfs, zenv = self.game / 'RomFS', []
         try:
             overrides = romfs_patches.prepare(self.g.dir, self.pkg_ver, romfs, self.aw / 'romfs_patches' / self.pkg_ver, self.device_oodle_job) if not self.derived else {}
@@ -1353,6 +1307,19 @@ class Port:
             nf, npk, raw, out = romfs_pack.pack_tree(romfs, self.aw / 'romfs_zstd' / self.pkg_ver, self.o.jobs, progress=lambda d, t: PROG.set(step='compressing the RomFS', done=d, total=t, unit='B'))
             say(f'RomFS compressed: {npk:,} of {nf:,} files packed, {raw / 2**30:.1f} GB → {out / 2**30:.1f} GB on the device')
             romfs, zenv = self.aw / 'romfs_zstd' / self.pkg_ver, ['DM_ROMFS_ZSTD=1']
+        self._prepared_romfs = (romfs, zenv, overrides)
+        return self._prepared_romfs
+
+    # ---- data: the files the app reads from its files folder ----
+    def data(self):
+        PROG.stage('data pack', step='button-icon font')
+        external = self.o.external_runtime
+        font_env, font_files = self.button_font() if external else ([], {})
+        if self.o.shared_font:   # the host serves it for every shared-font type but the button icons (hle_sdk16.c font_get)
+            font_env, font_files = font_env + [f'DM_SHARED_FONT={datapack.files_folder(self.package)}/standard.ttf'], {**font_files, 'standard.ttf': self.o.shared_font}
+        if external: font_files = {**font_files, **self.fps_files}   # fpslock.tsv beside the button font; bundled mode keeps both in the APK
+        dst = self.o.out / f'{app_stem(self.g, self.app_name)}-data'
+        romfs, zenv, overrides = self.prepare_romfs()
         fps_env = self.fps_env if external else [row for row in self.fps_env if not row.startswith('DM_FPS_LOCKS=')]
         aspect_env = [f'DM_PRESENT_ASPECT={self.o.aspect}'] if self.o.aspect else (['DM_PRESENT_ASPECT=43:18'] if self.o.aspect_ratio == '21:9' else [])
         pack_files = {**font_files, **({'vk_pipelines.seed.bin': self.o.pipelines} if self.o.pipelines else {})}

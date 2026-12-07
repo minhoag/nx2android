@@ -23,7 +23,7 @@ final class DriverFlow {
     private static final String TRUSTED_NOTICE =
             "Import GPU driver ZIPs (such as Turnip) from trusted sources only.";
     private static final String RESTART_NOTICE =
-            "Changes take effect on the next app launch. Close and reopen the app to apply (the app will not restart automatically).";
+            "Close and reopen the app to apply the new driver.";
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static WeakReference<Activity> activity = new WeakReference<>(null);
@@ -42,10 +42,6 @@ final class DriverFlow {
     }
 
     private DriverFlow() {}
-
-    static boolean isBusy() {
-        return opBusy || picking;
-    }
 
     static Intent buildPickerIntent() {
         return new Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -140,7 +136,7 @@ final class DriverFlow {
         Toast.makeText(a, "Importing GPU driver ZIP from trusted source...", Toast.LENGTH_LONG).show();
         if (!runAsync(a, ctx -> DriverStore.importZip(ctx, uri), (ok, st, err) -> {
             if (ok && st != null) {
-                showNotice("Selected for next launch:\n" + st.summary()
+                showNotice("Selected for next launch:\n" + st.summary(a)
                         + "\n\n" + RESTART_NOTICE + "\n\n" + TRUSTED_NOTICE, true);
             } else {
                 showNotice("Import failed: " + err + "\n\nPrevious driver selection was kept.", false);
@@ -178,17 +174,20 @@ final class DriverFlow {
         if (a.isFinishing() || a.isDestroyed()) return;
         DriverStore.State st = DriverStore.load(a);
         String active = lastActiveDriver != null && !lastActiveDriver.isEmpty() ? lastActiveDriver : "Unknown";
+        String bundledName = DriverStore.bundledDriverName(a);
+        boolean hasBundled = bundledName != null && !bundledName.isEmpty();
+        String defaultLabel = hasBundled ? bundledName : "System Default";
+
         StringBuilder message = new StringBuilder();
-        message.append("Active this launch: ").append(active)
-                .append("\nSelected for next launch: ").append(st.summary())
-                .append("\n\n").append(RESTART_NOTICE)
-                .append("\n\n").append(TRUSTED_NOTICE);
+        message.append("Active: ").append(active)
+                .append("\n").append(RESTART_NOTICE);
         if (feedback != null && !feedback.isEmpty()) {
             message.append("\n\n").append(feedback);
         }
 
         float density = a.getResources().getDisplayMetrics().density;
         int padding = (int) (20 * density);
+        int sectionGap = (int) (12 * density);
         LinearLayout content = new LinearLayout(a);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(padding, padding / 2, padding, padding / 2);
@@ -197,29 +196,38 @@ final class DriverFlow {
         text.setText(message.toString());
         content.addView(text);
 
+        TextView selectHeader = new TextView(a);
+        selectHeader.setText("Select Driver:");
+        selectHeader.setPadding(0, sectionGap, 0, (int) (4 * density));
+        content.addView(selectHeader);
+
         AlertDialog shown = new AlertDialog.Builder(a)
                 .setTitle("Manage Drivers")
                 .setPositiveButton("Done", null)
                 .create();
 
-        RadioButton defaultBtn = addRadioRow(a, content, "Build Default", st.mode == DriverStore.Mode.DEFAULT, null);
-        RadioButton systemBtn = addRadioRow(a, content, "System Driver", st.mode == DriverStore.Mode.SYSTEM, null);
+        boolean systemChecked = hasBundled
+                ? st.mode == DriverStore.Mode.SYSTEM
+                : (st.mode == DriverStore.Mode.SYSTEM || st.mode == DriverStore.Mode.DEFAULT);
+        RadioButton systemBtn = addRadioRow(a, content, "System Default", systemChecked, null);
+        RadioButton bundledBtn = hasBundled
+                ? addRadioRow(a, content, bundledName, st.mode == DriverStore.Mode.DEFAULT, null)
+                : null;
         if (st.mode == DriverStore.Mode.CUSTOM) {
             Button removeBtn = new Button(a);
             removeBtn.setText("Remove");
             removeBtn.setOnClickListener(v -> new AlertDialog.Builder(a)
                     .setTitle("Remove imported driver")
-                    .setMessage("Remove " + st.displayName + "?\n\nNext launch will use Build Default. "
-                            + "The currently loaded driver stays active until you close and reopen the app.")
+                    .setMessage("Remove " + st.displayName + "?\n\nNext launch will use " + defaultLabel + ".")
                     .setNegativeButton("Cancel", null)
                     .setPositiveButton("Remove", (d, w) -> {
                         shown.dismiss();
                         runManageAction(a, "Removing imported driver...",
                                 DriverStore::resetDefault,
-                                "Imported driver removed. Build Default will be used on the next app launch.");
+                                "Removed imported driver. Next launch: " + defaultLabel + ".");
                     })
                     .show());
-            addRadioRow(a, content, st.summary(), true, removeBtn);
+            addRadioRow(a, content, st.summary(a), true, removeBtn);
         }
 
         ScrollView scroll = new ScrollView(a);
@@ -227,20 +235,22 @@ final class DriverFlow {
         shown.setView(scroll);
         shown.show();
 
-        defaultBtn.setOnClickListener(v -> {
-            if (st.mode == DriverStore.Mode.DEFAULT) return;
-            shown.dismiss();
-            runManageAction(a, "Selecting Build Default...",
-                    DriverStore::resetDefault,
-                    "Build Default selected for next launch.");
-        });
         systemBtn.setOnClickListener(v -> {
-            if (st.mode == DriverStore.Mode.SYSTEM) return;
+            if (systemChecked) return;
             shown.dismiss();
-            runManageAction(a, "Selecting System Driver...",
-                    DriverStore::setSystem,
-                    "System Driver selected for next launch.");
+            runManageAction(a, "Selecting System Default...",
+                    hasBundled ? DriverStore::setSystem : DriverStore::resetDefault,
+                    "Selected System Default.");
         });
+        if (bundledBtn != null) {
+            bundledBtn.setOnClickListener(v -> {
+                if (st.mode == DriverStore.Mode.DEFAULT) return;
+                shown.dismiss();
+                runManageAction(a, "Selecting " + bundledName + "...",
+                        DriverStore::resetDefault,
+                        "Selected " + bundledName + ".");
+            });
+        }
     }
 
     private static RadioButton addRadioRow(Activity a, LinearLayout parent, String label, boolean checked, Button trailing) {

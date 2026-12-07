@@ -45,16 +45,36 @@ def files_folder(package): return f'/sdcard/Android/data/{package}/files'
 SEEDABLE = ('RomFS', 'aoc')   # parts another port of the same game version on the device can give a new install (porter/install.py seed_from_sibling)
 
 
+def _part_key_from_files(files):
+    files = sorted(files)
+    h = hashlib.sha256(''.join(f'{rel}\t{size}\n' for rel, size in files).encode('utf-8')).hexdigest()
+    return {'files': len(files), 'bytes': sum(s for _, s in files), 'key': h}
+
+
 def part_key(d, part):
     """{'files', 'bytes', 'key'} of a pack part (RomFS, aoc): the key is a hash of its paths and sizes. Two packs of one game version have the same key for the same
     files (a RomFS is the game's own, the same in every port of that version; a packed RomFS has other sizes), which lets an install copy the part on the device
     from another port of the game instead of pushing it again. None when the part is not in the pack"""
-    import hashlib
     r = Path(d) / part
     if not r.is_dir(): return None
-    files = sorted((p.relative_to(r).as_posix(), p.stat().st_size) for p in r.rglob('*') if p.is_file())
-    h = hashlib.sha256(''.join(f'{rel}\t{size}\n' for rel, size in files).encode('utf-8')).hexdigest()
-    return {'files': len(files), 'bytes': sum(s for _, s in files), 'key': h}
+    return _part_key_from_files((p.relative_to(r).as_posix(), p.stat().st_size) for p in r.rglob('*') if p.is_file())
+
+
+def data_identity(romfs, romfs_overrides=None):
+    """Runtime-independent expected game data identity for runtime/manifest.json: the staged RomFS path+size fingerprint (None when the game has no RomFS files)
+    and override SHA-256 map, computed from the exact staged RomFS tree and prepared overrides that build() writes."""
+    entries = {}
+    if romfs:
+        r = Path(romfs)
+        if r.is_dir():
+            for p in r.rglob('*'):
+                if p.is_file(): entries[p.relative_to(r).as_posix()] = p.stat().st_size
+    overrides = {}
+    for name, src in sorted((romfs_overrides or {}).items()):
+        p = Path(src)
+        entries[Path(name).as_posix()] = p.stat().st_size
+        overrides[name] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return {'romfs': _part_key_from_files(entries.items()) if entries else None, 'romfs_overrides': overrides}
 
 
 def romfs_sizes(d):   # {path in the RomFS: size} of the pack in d, '/'-separated as the device lists them (install --romfs-at compares a folder on the device with it)
