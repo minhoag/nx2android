@@ -1208,13 +1208,9 @@ class Port:
         self.runtime_bundle, runtime_assets = None, []
         if not self.o.external_runtime:   # bundled: modules, shaders, button font and fpslock ride in the APK; --external-runtime leaves them in the data pack
             _, font_files = self.button_font()
-            romfs, _, overrides = self.prepare_romfs()
-            expected_identity = datapack.data_identity(romfs, overrides)
-            migrations = runtimebundle.load_migrations(self.g.dir, self.package, self.ap.id, self.pkg_ver, expected_identity)
             _, self.runtime_bundle, runtime_assets = runtimebundle.build(
                 self.aw / 'runtime-bundle', self.patched, self.dmsv, font_files, self.fps_files,
-                self.package, self.ap.id, self.pkg_ver, self.profile_h,
-                data_identity=expected_identity, migrations=migrations, profile_env=self.ap.env)
+                self.package, self.ap.id, self.pkg_ver, self.profile_h, profile_env=self.ap.env)
         driver = self.o.vulkan_driver
         if driver and driver.name != driver_lib_name(driver):   # packed under a lib*.so name (driver_lib_name), copied beside the host library
             driver = self.so.parent / driver_lib_name(driver); shutil.copyfile(self.o.vulkan_driver, driver)
@@ -1294,22 +1290,6 @@ class Port:
         top = Image.new('RGBA', (layer, layer)); top.paste(art.resize((shown, shown), Image.LANCZOS), ((layer - shown) // 2,) * 2); top.save(fg)
         return ['--icon', plain, '--icon-fg', fg, '--icon-bg', bg]
 
-    def prepare_romfs(self):
-        """Prepare RomFS overrides and optional zstd compression once so the APK's data_identity and the data pack use the exact same staged tree."""
-        cached = getattr(self, '_prepared_romfs', None)
-        if cached is not None: return cached
-        romfs, zenv = self.game / 'RomFS', []
-        try:
-            overrides = romfs_patches.prepare(self.g.dir, self.pkg_ver, romfs, self.aw / 'romfs_patches' / self.pkg_ver, self.device_oodle_job) if not self.derived else {}
-        finally: self.device_oodle_end()
-        if self.ap.romfs_zstd and romfs.is_dir():   # android.tsv romfs zstd: packed copies of the files that compress, made once into the build folder; the rest stay links to the extraction
-            PROG.set(step='compressing the RomFS', done=0, total=1, unit='B')
-            nf, npk, raw, out = romfs_pack.pack_tree(romfs, self.aw / 'romfs_zstd' / self.pkg_ver, self.o.jobs, progress=lambda d, t: PROG.set(step='compressing the RomFS', done=d, total=t, unit='B'))
-            say(f'RomFS compressed: {npk:,} of {nf:,} files packed, {raw / 2**30:.1f} GB → {out / 2**30:.1f} GB on the device')
-            romfs, zenv = self.aw / 'romfs_zstd' / self.pkg_ver, ['DM_ROMFS_ZSTD=1']
-        self._prepared_romfs = (romfs, zenv, overrides)
-        return self._prepared_romfs
-
     # ---- data: the files the app reads from its files folder ----
     def data(self):
         PROG.stage('data pack', step='button-icon font')
@@ -1319,7 +1299,15 @@ class Port:
             font_env, font_files = font_env + [f'DM_SHARED_FONT={datapack.files_folder(self.package)}/standard.ttf'], {**font_files, 'standard.ttf': self.o.shared_font}
         if external: font_files = {**font_files, **self.fps_files}   # fpslock.tsv beside the button font; bundled mode keeps both in the APK
         dst = self.o.out / f'{app_stem(self.g, self.app_name)}-data'
-        romfs, zenv, overrides = self.prepare_romfs()
+        romfs, zenv = self.game / 'RomFS', []
+        try:
+            overrides = romfs_patches.prepare(self.g.dir, self.pkg_ver, romfs, self.aw / 'romfs_patches' / self.pkg_ver, self.device_oodle_job) if not self.derived else {}
+        finally: self.device_oodle_end()
+        if self.ap.romfs_zstd and romfs.is_dir():   # android.tsv romfs zstd: packed copies of the files that compress, made once into the build folder; the rest stay links to the extraction
+            PROG.set(step='compressing the RomFS', done=0, total=1, unit='B')
+            nf, npk, raw, out = romfs_pack.pack_tree(romfs, self.aw / 'romfs_zstd' / self.pkg_ver, self.o.jobs, progress=lambda d, t: PROG.set(step='compressing the RomFS', done=d, total=t, unit='B'))
+            say(f'RomFS compressed: {npk:,} of {nf:,} files packed, {raw / 2**30:.1f} GB → {out / 2**30:.1f} GB on the device')
+            romfs, zenv = self.aw / 'romfs_zstd' / self.pkg_ver, ['DM_ROMFS_ZSTD=1']
         fps_env = self.fps_env if external else [row for row in self.fps_env if not row.startswith('DM_FPS_LOCKS=')]
         aspect_env = [f'DM_PRESENT_ASPECT={self.o.aspect}'] if self.o.aspect else (['DM_PRESENT_ASPECT=43:18'] if self.o.aspect_ratio == '21:9' else [])
         pack_files = {**font_files, **({'vk_pipelines.seed.bin': self.o.pipelines} if self.o.pipelines else {})}
